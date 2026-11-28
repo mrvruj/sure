@@ -679,6 +679,313 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
     assert account.holdings.exists?(calculated.id)
   end
 
+  # A sync on the date of the last one leaves that date's rows in place, so a
+  # position it no longer reports would still be current there.
+  test "a position a sync on the same date no longer reports is at zero on that date" do
+    snapshot_date = Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings(
+      "a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ],
+      "b" => [ b, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ]
+    )
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    closed = account.holdings.find_by!(security: b, date: snapshot_date)
+    assert_equal 0, closed.qty
+    assert_equal 0, closed.amount
+    assert_equal 50, closed.price, "keeps its price"
+    assert_equal [ a.id ], account.current_holdings.pluck(:security_id)
+    assert_equal 0, Holding::PortfolioSnapshot.new(account).to_h.fetch(b.id)
+  end
+
+  # A sync that reports no holdings writes no row, so without one the last
+  # snapshot would stay the newest date and its positions current.
+  test "a sync that reports no holdings closes the last snapshot's positions on today" do
+    snapshot_date = Date.current - 3
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings(
+      "a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ],
+      "b" => [ b, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ]
+    )
+    process_holdings({})
+
+    assert_empty account.current_holdings
+    assert_equal Date.current, account.latest_provider_holdings_snapshot_date
+    assert_equal [ [ a.id, 0, 50 ], [ b.id, 0, 50 ] ].sort,
+      account.holdings.where(date: Date.current).pluck(:security_id, :qty, :price).map { |id, qty, price| [ id, qty.to_i, price.to_i ] }.sort
+    assert_equal [ 10, 5 ], [ a, b ].map { |security| account.holdings.find_by!(security: security, date: snapshot_date).qty }
+  end
+
+  # A holding skipped for a missing price or quantity is still reported, so
+  # its row on that date stands, while a position missing from the payload
+  # is closed.
+  test "a position a same-date sync reports but skips keeps its quantity" do
+    snapshot_date = Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    c = Security.create!(ticker: "GOOGL", name: "Google", exchange_operating_mic: "XNAS", country_code: "US")
+    d = Security.create!(ticker: "AMZN", name: "Amazon", exchange_operating_mic: "XNAS", country_code: "US")
+    link_account_provider!
+    dated = { "institution_price_as_of" => snapshot_date.to_s }
+
+    process_holdings(
+      "a" => [ a, dated.merge("quantity" => 10) ],
+      "b" => [ b, dated.merge("quantity" => 5) ],
+      "c" => [ c, dated.merge("quantity" => 4) ],
+      "d" => [ d, dated.merge("quantity" => 3) ]
+    )
+    process_holdings(
+      "a" => [ a, dated.merge("quantity" => 10) ],
+      "b" => [ b, dated.merge("quantity" => 5, "institution_price" => nil) ],
+      "c" => [ c, dated.merge("quantity" => nil) ]
+    )
+
+    assert_equal [ 10, 5, 4, 0 ], [ a, b, c, d ].map { |security| account.holdings.find_by!(security: security, date: snapshot_date).qty }
+    assert_equal [ a.id, b.id, c.id ].sort, account.current_holdings.pluck(:security_id).sort
+  end
+
+  # A holding whose security does not resolve could be any position, so
+  # none is closed.
+  test "a sync with a holding whose security does not resolve closes nothing" do
+    snapshot_date = Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings(
+      "a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ],
+      "b" => [ b, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ]
+    )
+    process_holdings(
+      "a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ],
+      "x" => [ nil, { "quantity" => 5, "institution_price_as_of" => snapshot_date.to_s } ]
+    )
+
+    assert_equal 5, account.holdings.find_by!(security: b, date: snapshot_date).qty
+    assert_equal [ a.id, b.id ].sort, account.current_holdings.pluck(:security_id).sort
+  end
+
+  # Brokerage cash is the cash balance, not a position, so a payload with
+  # nothing else reports no positions.
+  test "a sync that reports only brokerage cash closes the last snapshot's positions" do
+    snapshot_date = Date.current - 1
+    a = securities(:aapl)
+    link_account_provider!
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ])
+    @security_resolver.stubs(:resolve).with(plaid_security_id: "cash")
+                      .returns(OpenStruct.new(security: nil, cash_equivalent?: true, brokerage_cash?: true))
+    @plaid_account.update!(raw_holdings_payload: { "holdings" => [
+      { "security_id" => "cash", "quantity" => 1000, "institution_price" => 1, "iso_currency_code" => "USD",
+        "institution_price_as_of" => snapshot_date.to_s }
+    ] })
+    PlaidAccount::Investments::HoldingsProcessor.new(@plaid_account, security_resolver: @security_resolver).process
+
+    assert_equal 0, account.holdings.find_by!(security: a, date: snapshot_date).qty
+    assert_empty account.current_holdings
+  end
+
+  # The payload reports a security, so nothing is unresolved, but it writes
+  # no row: it says nothing usable about what is held.
+  test "a sync whose holdings were all left out closes nothing" do
+    snapshot_date = Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => snapshot_date.to_s } ])
+    process_holdings("b" => [ b, { "quantity" => 3, "institution_price" => nil, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    assert_equal [ a.id ], account.current_holdings.pluck(:security_id)
+    assert_equal 10, account.holdings.find_by!(security: a, date: snapshot_date).qty
+  end
+
+  # The closures are taken from the snapshot the sync replaces, read before
+  # it writes. Read after, a sync on a later date found only its own rows
+  # there, so B stayed held on D1 and, once D3 reported it again, read as
+  # held on D2 too.
+  test "a position a sync on a later date no longer reports is at zero on that date" do
+    d1, d2, d3 = Date.current - 5, Date.current - 3, Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ])
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d2.to_s } ])
+
+    closed = account.holdings.find_by!(security: b, date: d2)
+    assert_equal [ 0, 0, 50 ], [ closed.qty, closed.amount, closed.price ]
+    assert_equal [ a.id ], account.current_holdings.pluck(:security_id)
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d3.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d3.to_s } ])
+
+    assert_equal [ 5, 0, 5 ], [ d1, d2, d3 ].map { |date| account.holdings.find_by!(security: b, date: date).qty }
+  end
+
+  # The import adapter matches a row given no external_id by security, date
+  # and currency, whichever provider wrote it. Settling B there zeroed
+  # another provider's row and took it over as Plaid's. That row holds the
+  # only place B can have on D2, so the settle leaves it and writes nothing.
+  test "a settle leaves another provider's row on the snapshot date alone" do
+    d1, d2 = Date.current - 5, Date.current - 3
+    a, b = securities(:aapl), securities(:msft)
+    plaid = link_account_provider!
+    other_provider = AccountProvider.create!(account: account, provider: simplefin_account)
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ])
+    other = account.holdings.create!(security: b, date: d2, qty: 3, price: 40, amount: 120, currency: "USD",
+                                     account_provider_id: other_provider.id)
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d2.to_s } ])
+
+    other.reload
+    assert_equal [ 3, 120, other_provider.id ], [ other.qty.to_i, other.amount.to_i, other.account_provider_id ]
+    assert_equal [ a.id ], account.holdings.where(date: d2, account_provider_id: plaid.id).pluck(:security_id)
+    assert_equal 5, account.holdings.find_by!(security: b, date: d1).qty
+  end
+
+  # Another provider's row for B on another date, or in another currency,
+  # takes nothing from Plaid's: its zero is still written on D2.
+  test "a settle still writes Plaid's row beside another provider's rows elsewhere" do
+    d1, d2 = Date.current - 5, Date.current - 3
+    a, b = securities(:aapl), securities(:msft)
+    plaid = link_account_provider!
+    other_provider = AccountProvider.create!(account: account, provider: simplefin_account)
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ])
+    account.holdings.create!(security: b, date: d2 - 1, qty: 3, price: 40, amount: 120, currency: "USD",
+                             account_provider_id: other_provider.id)
+    account.holdings.create!(security: b, date: d2, qty: 3, price: 40, amount: 120, currency: "EUR",
+                             account_provider_id: other_provider.id)
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d2.to_s } ])
+
+    closed = account.holdings.find_by!(security: b, date: d2, currency: "USD")
+    assert_equal [ 0, 0, plaid.id ], [ closed.qty, closed.amount, closed.account_provider_id ]
+    assert_equal [ 3, 3 ], account.holdings.where(account_provider_id: other_provider.id).pluck(:qty).map(&:to_i)
+  end
+
+  # PlaidAccount::Processor#process_investments logs a failure and carries
+  # on with the sync, so a settle that fails part way must not leave the
+  # writes before it.
+  test "a write that fails part way through a sync leaves no row of it" do
+    d1, d2 = Date.current - 5, Date.current - 3
+    a, b = securities(:aapl), securities(:msft)
+    c = Security.create!(ticker: "GOOGL", name: "Google", exchange_operating_mic: "XNAS", country_code: "US")
+    link_account_provider!
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ],
+                     "c" => [ c, { "quantity" => 2, "institution_price_as_of" => d1.to_s } ])
+    before = account.holdings.order(:id).pluck(:id, :date, :qty)
+
+    processor = holdings_processor("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d2.to_s } ])
+    calls = 0
+    processor.send(:import_adapter).singleton_class.prepend(Module.new do
+      define_method(:import_holding) do |**kwargs|
+        calls += 1
+        raise ActiveRecord::StatementInvalid, "write failed" if calls == 3
+
+        super(**kwargs)
+      end
+    end)
+
+    assert_raises(ActiveRecord::StatementInvalid) { processor.process }
+
+    assert_equal 3, calls, "the sync's own row and B's zero were written before C's failed"
+    assert_equal before, account.holdings.order(:id).pluck(:id, :date, :qty)
+    assert_not account.holdings.exists?(date: d2)
+  end
+
+  # A position reported without a usable row is still held. Left on the
+  # last snapshot's date, it would drop out of current holdings, which take
+  # the newest date only, so its last row moves onto the new date.
+  test "a position a sync on a later date reports but skips is carried onto that date" do
+    d1, d2 = Date.current - 3, Date.current - 1
+    a, b, c = securities(:aapl), securities(:msft), Security.create!(ticker: "GOOGL", name: "Google", exchange_operating_mic: "XNAS", country_code: "US")
+    link_account_provider!
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ],
+                     "c" => [ c, { "quantity" => 4, "institution_price_as_of" => d1.to_s } ])
+    account.holdings.find_by!(security: b, date: d1).set_manual_cost_basis!(42)
+    process_holdings("a" => [ a, { "quantity" => 12, "institution_price" => 60, "institution_price_as_of" => d2.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price" => nil, "institution_price_as_of" => d2.to_s } ])
+
+    carried = account.holdings.find_by!(security: b, date: d2)
+    assert_equal [ 5, 250, 50, "USD" ], [ carried.qty, carried.amount, carried.price, carried.currency ]
+    assert_equal [ 42, true ], [ carried.cost_basis.to_i, carried.cost_basis_locked ], "the correction carries over"
+    assert_equal 0, account.holdings.find_by!(security: c, date: d2).qty, "a position the sync omits is still closed"
+    assert_equal [ a.id, b.id ].sort, account.current_holdings.pluck(:security_id).sort
+  end
+
+  # A holding whose security does not resolve could be any position, so a
+  # later sync cannot say any of the last snapshot's positions is gone, and
+  # all of them move onto its date.
+  test "a sync on a later date with a holding whose security does not resolve carries every position" do
+    d1, d2 = Date.current - 3, Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d1.to_s } ],
+                     "b" => [ b, { "quantity" => 5, "institution_price_as_of" => d1.to_s } ])
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price_as_of" => d2.to_s } ],
+                     "x" => [ nil, { "quantity" => 5, "institution_price_as_of" => d2.to_s } ])
+
+    assert_equal 5, account.holdings.find_by!(security: b, date: d2).qty
+    assert_equal [ a.id, b.id ].sort, account.current_holdings.pluck(:security_id).sort
+  end
+
+  # A payload dated before the current snapshot that writes nothing has no
+  # snapshot to put in its place, so the current one stays.
+  test "a sync dated before the last one that writes nothing leaves the last snapshot" do
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+    process_holdings("a" => [ a, { "quantity" => 10 } ], "b" => [ b, { "quantity" => 5 } ])
+
+    process_holdings("a" => [ a, { "quantity" => 10, "institution_price" => nil, "institution_price_as_of" => (Date.current - 1).to_s } ],
+                     "b" => [ b, { "quantity" => nil, "institution_price_as_of" => (Date.current - 1).to_s } ])
+
+    assert_equal [ a.id, b.id ].sort, account.current_holdings.pluck(:security_id).sort
+    assert_equal [ Date.current ], account.current_holdings.pluck(:date).uniq
+  end
+
+  test "a sync dated before the last one replaces it and closes what it no longer reports" do
+    snapshot_date = Date.current - 1
+    a, b = securities(:aapl), securities(:msft)
+    link_account_provider!
+    process_holdings("a" => [ a, { "quantity" => 10 } ], "b" => [ b, { "quantity" => 5 } ])
+
+    process_holdings("a" => [ a, { "quantity" => 12, "institution_price_as_of" => snapshot_date.to_s } ])
+
+    assert_not account.holdings.where(date: Date.current).exists?
+    assert_equal 0, account.holdings.find_by!(security: b, date: snapshot_date).qty
+    assert_equal [ [ a.id, 12 ] ], account.current_holdings.pluck(:security_id, :qty).map { |id, qty| [ id, qty.to_i ] }
+  end
+
+  # A payload with only brokerage cash, dated before the last snapshot, is
+  # still Plaid reporting no positions: it closes them on its date and
+  # replaces the later snapshot.
+  test "a sync dated before the last one that reports only brokerage cash closes its positions" do
+    snapshot_date = Date.current - 1
+    a = securities(:aapl)
+    link_account_provider!
+    process_holdings("a" => [ a, { "quantity" => 10 } ])
+
+    @security_resolver.stubs(:resolve).with(plaid_security_id: "cash")
+                      .returns(OpenStruct.new(security: nil, cash_equivalent?: true, brokerage_cash?: true))
+    @plaid_account.update!(raw_holdings_payload: { "holdings" => [
+      { "security_id" => "cash", "quantity" => 1000, "institution_price" => 1, "iso_currency_code" => "USD",
+        "institution_price_as_of" => snapshot_date.to_s }
+    ] })
+    PlaidAccount::Investments::HoldingsProcessor.new(@plaid_account, security_resolver: @security_resolver).process
+
+    assert_not account.holdings.where(date: Date.current).exists?
+    assert_equal 0, account.holdings.find_by!(security: a, date: snapshot_date).qty
+    assert_empty account.current_holdings
+  end
+
   # Without an account provider the rows are written with none, like
   # calculated rows; nothing later may be removed by matching a nil provider.
   test "with no account provider no later row is removed" do
@@ -699,8 +1006,18 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
       AccountProvider.create!(account: account, provider: @plaid_account).tap { @plaid_account.reload }
     end
 
+    def simplefin_account
+      item = SimplefinItem.create!(family: account.family, name: "SF", access_url: "https://example.com/access")
+      SimplefinAccount.create!(simplefin_item: item, name: "Broker", account_id: "sf_1",
+                               currency: "USD", account_type: "investment", current_balance: 0)
+    end
+
     # entries: { plaid_security_id => [security, holding attributes] }
     def process_holdings(entries)
+      holdings_processor(entries).process
+    end
+
+    def holdings_processor(entries)
       holdings = entries.map do |plaid_security_id, (security, attributes)|
         @security_resolver.stubs(:resolve)
                           .with(plaid_security_id: plaid_security_id)
@@ -710,6 +1027,6 @@ class PlaidAccount::Investments::HoldingsProcessorTest < ActiveSupport::TestCase
       end
 
       @plaid_account.update!(raw_holdings_payload: { "holdings" => holdings })
-      PlaidAccount::Investments::HoldingsProcessor.new(@plaid_account, security_resolver: @security_resolver).process
+      PlaidAccount::Investments::HoldingsProcessor.new(@plaid_account, security_resolver: @security_resolver)
     end
 end
