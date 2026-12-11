@@ -15,6 +15,28 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
   end
 
+  # SimpleFIN counts a settlement fund in cash_balance and also lists it as a
+  # holding, so the cash row shows only the cash outside the fund.
+  test "the cash row leaves out a SimpleFIN settlement fund listed as a holding" do
+    simplefin_item = SimplefinItem.create!(family: @account.family, name: "Example SimpleFIN", access_url: "https://example.com/access")
+    simplefin_account = SimplefinAccount.create!(simplefin_item: simplefin_item, name: "Brokerage", account_id: "sf_brokerage",
+                                                 account_type: "investment", currency: "USD", current_balance: @account.balance)
+    link = AccountProvider.create!(account: @account, provider: simplefin_account)
+    fund = Security.create!(ticker: "SPAXX", name: "Example Government Money Market")
+    @account.holdings.create!(security: fund, account_provider: link, date: Date.current, qty: 2000, price: 1, amount: 2000, currency: "USD")
+
+    get holdings_url(account_id: @account.id)
+    assert_response :success
+    assert_select "p", text: I18n.t("holdings.cash.brokerage_cash")
+    assert_select "p.privacy-sensitive", text: "$3,000.00"
+
+    @account.holdings.where(security: fund).update_all(qty: 5000, amount: 5000)
+
+    get holdings_url(account_id: @account.id)
+    assert_response :success
+    assert_select "p", text: I18n.t("holdings.cash.brokerage_cash"), count: 0
+  end
+
   # Each row shows its average cost, so the list loads them all together
   # rather than running the per-holding fallback once per row.
   test "the holdings list reads every row's average cost together" do

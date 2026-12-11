@@ -1596,7 +1596,70 @@ class AccountTest < ActiveSupport::TestCase
     end
   end
 
+  test "cash_balance_outside_holdings leaves out a SimpleFIN settlement fund listed as a holding" do
+    account = accounts(:investment)
+    link = link_to_simplefin(account)
+    add_holding(account, ticker: "SPAXX", name: "Example Government Money Market", amount: 2000, account_provider: link)
+
+    assert_equal account.cash_balance - 2000, account.cash_balance_outside_holdings
+  end
+
+  test "cash_balance_outside_holdings does not go below zero for SimpleFIN" do
+    account = accounts(:investment)
+    link = link_to_simplefin(account)
+    add_holding(account, ticker: "SPAXX", name: "Example Government Money Market", amount: account.cash_balance + 1000, account_provider: link)
+
+    assert_equal 0, account.cash_balance_outside_holdings
+  end
+
+  test "cash_balance_outside_holdings keeps SimpleFIN holdings in another currency" do
+    account = accounts(:investment)
+    link = link_to_simplefin(account)
+    Holding.create!(account: account, security: Security.cash_for(account, currency: "CAD"), account_provider: link,
+                    date: Date.current, qty: 1000, price: 1, amount: 1000, currency: "CAD")
+    add_holding(account, ticker: "ZZMMF", name: "Example Money Market Fund", amount: 1000, currency: "CAD", account_provider: link)
+
+    assert_equal account.cash_balance, account.cash_balance_outside_holdings
+  end
+
+  test "cash_balance_outside_holdings leaves SnapTrade cash unchanged" do
+    account = accounts(:investment)
+    link = AccountProvider.create!(account: account, provider: snaptrade_accounts(:fidelity_401k))
+    add_holding(account, ticker: "SPAXX", name: "Example Government Money Market", amount: 2000, account_provider: link)
+
+    assert_equal "snaptrade", account.provider_name
+    assert_equal account.cash_balance, account.cash_balance_outside_holdings
+  end
+
+  test "cash_balance_outside_holdings leaves Plaid cash unchanged" do
+    account = accounts(:investment)
+    link = AccountProvider.create!(account: account, provider: plaid_accounts(:one))
+    add_holding(account, ticker: "SPAXX", name: "Example Government Money Market", amount: 2000, account_provider: link)
+
+    assert_equal "plaid", account.provider_name
+    assert_equal account.cash_balance, account.cash_balance_outside_holdings
+  end
+
+  test "cash_balance_outside_holdings leaves manual account cash unchanged" do
+    account = accounts(:investment)
+    add_holding(account, ticker: "SPAXX", name: "Example Government Money Market", amount: 2000)
+
+    assert_equal account.cash_balance, account.cash_balance_outside_holdings
+  end
+
   private
+    def link_to_simplefin(account)
+      simplefin_item = SimplefinItem.create!(family: account.family, name: "Example SimpleFIN", access_url: "https://example.com/access")
+      simplefin_account = SimplefinAccount.create!(simplefin_item: simplefin_item, name: "Brokerage", account_id: "sf_brokerage",
+                                                   account_type: "investment", currency: "USD", current_balance: account.balance)
+      AccountProvider.create!(account: account, provider: simplefin_account)
+    end
+
+    def add_holding(account, ticker:, name:, amount:, currency: account.currency, account_provider: nil)
+      Holding.create!(account: account, security: Security.create!(ticker: ticker, name: name), account_provider: account_provider,
+                      date: Date.current, qty: amount, price: 1, amount: amount, currency: currency)
+    end
+
     def create_loan_with_start_date(start_date, opening_balance_date)
       Account.create_and_sync(
         {

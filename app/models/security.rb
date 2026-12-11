@@ -180,6 +180,17 @@ class Security < ApplicationRecord
     kind == "cash"
   end
 
+  # Whether this is a settlement or money market fund, by the tickers and name
+  # patterns in config/initializers/simplefin.rb. These are the rules
+  # SimplefinAccount::Investments::BalanceCalculator uses to count a fund as
+  # cash.
+  def money_market_fund?
+    simplefin = Rails.configuration.x.simplefin
+    return true if Array(simplefin.money_market_tickers).include?(ticker.to_s.upcase.strip)
+
+    Array(simplefin.money_market_patterns).any? { |pattern| name.to_s.match?(pattern) }
+  end
+
   # The country may be only a family's search hint, not where the instrument
   # is listed. A hint the exchange's own country confirms is the listing
   # country either way, so it is not treated as one.

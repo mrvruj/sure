@@ -489,4 +489,17 @@ class SecurityTest < ActiveSupport::TestCase
 
     assert_equal Money.new(200, "USD"), security.current_price_in("USD")
   end
+
+  test "money_market_fund? matches a known settlement fund ticker" do
+    assert Security.new(ticker: "spaxx", name: "Example Fund").money_market_fund?
+  end
+
+  test "money_market_fund? matches a money market name" do
+    assert Security.new(ticker: "ZZMMF", name: "Example Federal Money Market Fund").money_market_fund?
+  end
+
+  test "money_market_fund? is false for ordinary securities and synthetic cash" do
+    assert_not Security.new(ticker: "ZZEQTY", name: "Example Total Stock Market ETF").money_market_fund?
+    assert_not Security.cash_for(accounts(:investment)).money_market_fund?
+  end
 end

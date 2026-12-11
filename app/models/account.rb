@@ -874,6 +874,25 @@ class Account < ApplicationRecord
     end
   end
 
+  # Cash that the holdings list does not already show as a holding.
+  #
+  # SimpleFIN reports settlement and money market funds as holdings, and
+  # SimplefinAccount::Investments::BalanceCalculator also counts them in
+  # cash_balance, so a cash row next to the fund row would show the same money
+  # twice. Other providers build cash_balance differently (SnapTrade already
+  # takes its cash-equivalent positions out, Plaid counts funds as holdings),
+  # so their cash balance is returned unchanged. Only holdings in the account's
+  # currency are taken off, because cash_balance is in that currency.
+  def cash_balance_outside_holdings(holdings = current_holdings)
+    return cash_balance.to_d unless provider_name == "simplefin"
+
+    listed_cash = holdings
+      .select { |holding| holding.currency == currency && holding.security.money_market_fund? }
+      .sum { |holding| holding.amount.to_d }
+
+    [ cash_balance.to_d - listed_cash, 0 ].max
+  end
+
   def latest_provider_holdings_snapshot_date
     holdings.where.not(account_provider_id: nil).maximum(:date)
   end
